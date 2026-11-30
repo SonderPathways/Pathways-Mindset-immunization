@@ -176,11 +176,32 @@ class_metrics <- function(pred, truth, prefix = "") {
 # Stratified train/test split
 # Stratified train/test split (text columns converted to factors first,
 # so rare categories are known to the model even if absent from train)
-split_data <- function(data, outcome, p = 0.8, seed = 2026) {
+# split_data <- function(data, outcome, p = 0.8, seed = 2026) {
+#   data <- data %>% mutate(across(where(is.character), factor))
+#   set.seed(seed)
+#   idx <- createDataPartition(data[[outcome]], p = p, list = FALSE)
+#   list(train = data[idx, ], test = data[-idx, ])
+# }
+
+split_data <- function(data, outcome, psu = "v021", p = 0.8, seed = 2026) {
   data <- data %>% mutate(across(where(is.character), factor))
   set.seed(seed)
-  idx <- createDataPartition(data[[outcome]], p = p, list = FALSE)
-  list(train = data[idx, ], test = data[-idx, ])
+
+  # one row per PSU, labelled with its most common outcome class
+  psu_tab <- data %>%
+    count(.psu = .data[[psu]], .y = .data[[outcome]]) %>%
+    group_by(.psu) %>%
+    slice_max(n, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    mutate(.y = droplevels(factor(.y)))
+
+  # split the PSUs, stratified by that class
+  train_psus <- psu_tab$.psu[createDataPartition(psu_tab$.y, p = p, list = FALSE)]
+  in_train   <- data[[psu]] %in% train_psus
+
+  out <- list(train = data[in_train, ], test = data[!in_train, ])
+  stopifnot(length(intersect(out$train[[psu]], out$test[[psu]])) == 0)
+  out
 }
 
 # One weight setting: grow the tree on TRAIN, score every cp on TRAIN only
@@ -248,7 +269,7 @@ fml_urban <- segment_rank ~ hh.toilet.flush + med.dist + tv.yn + muslim + roof +
   religion + rad.yn + floor + any.hh.dis + hh.rooms.cat +
   hh.land + hh.animal + working.yn
 
-# ---- 80/20 stratified split ----
+# ---- ~ 80/20 stratified split not exact since split by PSU ----
 urban_split <- split_data(urban, "segment_rank", p = 0.8)
 urban_train <- urban_split$train
 urban_test  <- urban_split$test
@@ -271,10 +292,10 @@ results_urban <- run_grid(weight_grid_urban, fml_urban, urban_train)
 best_urban <- results_urban %>%
   filter(min_sens >= 0.80) %>%
   arrange(n_leaves, desc(mean_bal_acc))
-best_urban %>% print(n = 20, width = Inf)
+best_urban %>% print(n = 10, width = Inf)
 
 # ---- Refit the chosen model on TRAIN ----
-pick_urban <- best_urban[14, ]          # select the row number after reviewing the table
+pick_urban <- best_urban[56, ]          # select the row number after reviewing the table
 tree_urban_final <- fit_final(pick_urban, fml_urban, urban_train)
 
 # ---- Performance: training vs held-out test ----
@@ -291,6 +312,18 @@ prp(tree_urban_final, type = 5, varlen = 0, cex = .5)
 
 saveRDS(tree_urban_final, "national_urban_tree_train_test.rds")
 write.csv(df_compare,"national_urban_tree_train_test_performance.csv", row.names = FALSE)
+
+
+# sensivity analysis to merge ranked segments
+merge_u3 <- function(x) {
+  x <- as.character(x)
+  x[x %in% c("U3.1-NN", "U3.2-NN")] <- "U3.ALL-NN"
+  factor(x, levels = c("U1-NN", "U2-NN", "U3.ALL-NN"))
+}
+
+pred <- predict(tree_urban_final, newdata = urban_test, type = "class")
+confusionMatrix(merge_u3(pred), merge_u3(urban_test$segment_rank))
+
 ```
 
 #### 2.1.3 National Rural
@@ -301,7 +334,7 @@ fml_rural <- segment_rank ~ hh.toilet.flush + med.dist + tv.yn + muslim + roof +
   hh.noimp.housing + ed.level + hh.noimp.wall + marr.cohab  + hh.clean.fuel + med.cost + med.permis +      
   med.alone + religion + rad.yn + floor + any.hh.dis + hh.rooms.cat + hh.land + hh.animal + working.yn
 
-# ---- 80/20 stratified split ----
+# ---- 80/20 stratified split not exact since insuring none overapping PSU ----
 rural_split <- split_data(rural, "segment_rank", p = 0.8)
 rural_train <- rural_split$train
 rural_test  <- rural_split$test
@@ -328,7 +361,7 @@ best_rural <- results_rural %>%
 best_rural %>% print(n = 30, width = Inf)
 
 # ---- Refit the chosen model on TRAIN ----
-pick_rural <- best_rural[1, ]          # change the row number after reviewing the table
+pick_rural <- best_rural[9, ]          # change the row number after reviewing the table
 tree_rural_final <- fit_final(pick_rural, fml_rural, rural_train)
 
 # ---- Performance: training vs held-out test ----
@@ -344,8 +377,26 @@ confusionMatrix(predict(tree_rural_final, newdata = rural_test,  type = "class")
 prp(tree_rural_final, type = 5, varlen = 0, cex = .5)
 
 
+tree_rural_final <- readRDS("national_rural_tree_train_test.rds")
+
 saveRDS(tree_rural_final, "national_rural_tree_train_test.rds")
 write.csv(df_compare,"national_rural_tree_train_test_performance.csv", row.names = FALSE)
+
+# sensivity analysis to merge ranked segments
+merge_r <- function(x) {
+  x <- as.character(x)
+  x[x %in% c("R3.1-NN", "R3.2-NN")] <- "R3.ALL-NN"
+  x[x %in% c("R4.1-NN", "R4.2-NN")] <- "R4.ALL-NN"
+  factor(x)
+}
+
+pred <- predict(tree_rural_final, newdata = rural_test, type = "class")
+
+ref  <- merge_r(rural_test$segment_rank)
+pred <- factor(merge_r(pred), levels = levels(ref))
+
+confusionMatrix(pred, ref)
+
 ```
 
 #### 2.1.4 National Urban Kano Only
